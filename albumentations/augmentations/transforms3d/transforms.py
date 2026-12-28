@@ -15,6 +15,7 @@ from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 import numpy as np
 import torch
 from albucore import ImageInputT, flip_volume
+from numpy.typing import NDArray
 from pydantic import AfterValidator, NonNegativeInt, field_validator, model_validator
 
 from albumentations.augmentations.crops._sampling import SamplingMethod, sample_3d_crop_shape
@@ -40,6 +41,7 @@ from albumentations.core.type_definitions import (
     CV2_BORDER_CONSTANT,
     CV2_INTER_LINEAR,
     CV2_INTER_NEAREST,
+    NUM_RGB_CHANNELS,
     VECTOR_FIELD_3D_TARGET_NAMES,
     VOLUME_GEOMETRIC_TARGETS,
     C4GroupElement,
@@ -61,6 +63,7 @@ __all__ = [
     "Pad3D",
     "PadIfNeeded3D",
     "PatchSwap3D",
+    "RandomColorTwist3D",
     "RandomCrop3D",
     "RandomResizedCrop3D",
     "RandomRotate90_3D",
@@ -3064,6 +3067,113 @@ def _has_overlapping_patches(starts: tuple[PatchOrigin3D, ...], size: tuple[int,
                 return True
         occupied[cell] = origin
     return False
+
+
+# Bound the product of three gains so even byte-domain intermediates fit OpenCV's signed rounding step.
+_ColorFactorRange = Annotated[
+    tuple[float, float], AfterValidator(check_range_bounds(0, 128)), AfterValidator(nondecreasing)
+]
+
+
+class RandomColorTwist3D(VolumeOnlyTransform):
+    """Vary color and exposure across RGB volumes with one shared hue, saturation, contrast and brightness
+    adjustment to keep adjacent slices consistent.
+
+    Args:
+        hue_range (tuple[float, float]): Rotation in degrees from -360 to 360. Zero preserves hue.
+            Default: (-30, 30).
+        saturation_range (tuple[float, float]): Chroma multiplier from 0 to 128. Zero produces grayscale
+            and one preserves saturation. Default: (0.8, 1.2).
+        brightness_range (tuple[float, float]): Final gain from 0 to 128. Zero gives black and one
+            preserves brightness. Default: (0.8, 1.2).
+        contrast_range (tuple[float, float]): Contrast multiplier from 0 to 128 around the midpoint of
+            the intensity range. One preserves contrast. Default: (0.8, 1.2).
+        p (float): Probability of applying the transform. Default: 0.5.
+
+    Targets:
+        volume, volumes
+
+    Image types:
+        uint8, float16, float32
+
+    Number of channels:
+        3
+
+    Note:
+        - All four ranges are sampled independently and uniformly once per call. All slices and volumes
+          share the same RGB matrix. Non-RGB volumes raise ValueError.
+        - For normalized RGB columns, rotate (I, Q) clockwise in YIQ space, scale both by saturation,
+          then convert back to RGB. Luma is 0.299 R + 0.587 G + 0.114 B. For the resulting color x, output
+          brightness * (contrast * (x - 0.5) + 0.5). Only the final result is clipped.
+        - Floating-point colors use [0, 1]. Byte colors use [0, 255] and round to integers.
+          Fixed-point rounding can differ from floating-point evaluation by one byte level.
+
+    Examples:
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> volume = np.random.default_rng(137).integers(0, 256, (8, 32, 32, 3), dtype=np.uint8)
+        >>> pipeline = A.Compose([A.RandomColorTwist3D(hue_range=(-45, 45), p=1)], seed=137)
+        >>> result = pipeline(volume=volume)["volume"]
+        >>> result.shape
+        (8, 32, 32, 3)
+
+    See Also:
+        - `ColorJitter`: Randomize the order of separate image color adjustments.
+        - `FixedMeanContrast`: Change volume contrast around the measured mean.
+
+    """
+
+    _supported_channel_counts: ClassVar = frozenset({NUM_RGB_CHANNELS})
+
+    class InitSchema(BaseTransformInitSchema):
+        hue_range: Annotated[
+            tuple[float, float], AfterValidator(check_range_bounds(-360, 360)), AfterValidator(nondecreasing)
+        ]
+        saturation_range: _ColorFactorRange
+        brightness_range: _ColorFactorRange
+        contrast_range: _ColorFactorRange
+
+    def __init__(
+        self,
+        hue_range: tuple[float, float] = (-30, 30),
+        saturation_range: tuple[float, float] = (0.8, 1.2),
+        brightness_range: tuple[float, float] = (0.8, 1.2),
+        contrast_range: tuple[float, float] = (0.8, 1.2),
+        p: float = 0.5,
+    ):
+        super().__init__(p=p)
+        self.hue_range = hue_range
+        self.saturation_range = saturation_range
+        self.brightness_range = brightness_range
+        self.contrast_range = contrast_range
+
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        hue = sampling.py_random.uniform(*self.hue_range)
+        saturation = sampling.py_random.uniform(*self.saturation_range)
+        brightness = sampling.py_random.uniform(*self.brightness_range)
+        contrast = sampling.py_random.uniform(*self.contrast_range)
+        sampling.applied_overrides.update(
+            {
+                "hue_range": (hue, hue),
+                "saturation_range": (saturation, saturation),
+                "brightness_range": (brightness, brightness),
+                "contrast_range": (contrast, contrast),
+            },
+        )
+        matrix = f3d.color_twist_matrix(hue, saturation, brightness, contrast)
+        return SampledParams(params={"matrix": matrix})
+
+    def apply_to_volume(self, volume: VolumeType, matrix: NDArray[np.float32] | None, **params: Any) -> VolumeType:
+        return f3d.color_twist_3d(volume, matrix)
+
+    def apply_to_volumes(self, volumes: VolumeType, matrix: NDArray[np.float32] | None, **params: Any) -> VolumeType:
+        return f3d.color_twist_3d(volumes, matrix, batch=True)
 
 
 class FixedMeanContrast(VolumeOnlyTransform):

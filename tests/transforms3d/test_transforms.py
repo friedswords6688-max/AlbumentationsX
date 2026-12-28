@@ -376,6 +376,12 @@ def test_pad_if_needed_3d_fill_values():
     np.testing.assert_array_equal(transformed["mask3d"][:, :25, :], 128)  # top padding in mask
 
 
+def _volume_with_supported_channels(volume: np.ndarray, transform_cls: type[A.BasicTransform]) -> np.ndarray:
+    """Keep grayscale fixtures unless a transform requires an explicit channel count."""
+    channels = min(getattr(transform_cls, "_supported_channel_counts", (1,)))
+    return volume if channels == 1 else np.repeat(volume[..., None], channels, axis=-1)
+
+
 @pytest.mark.parametrize(
     ["augmentation_cls", "params"],
     get_primary_3d_transform_params(
@@ -551,6 +557,7 @@ def test_change_volume(volume, mask3d, augmentation_cls, params):
     """Check that the volume changes and that only geometric transforms change the paired mask."""
     aug = A.Compose([augmentation_cls(p=1, **params)], seed=0)
 
+    volume = _volume_with_supported_channels(volume, augmentation_cls)
     original_volume = volume.copy()
     original_mask3d = mask3d.copy()
 
@@ -753,6 +760,7 @@ def test_crop_3d_different_shapes(volume_shape):
 def test_return_nonzero(volume, mask3d, augmentation_cls, params):
     """Mistakes in clipping may lead to zero image, testing for that"""
     aug = A.Compose([augmentation_cls(**params, p=1)], seed=42)
+    volume = _volume_with_supported_channels(volume, augmentation_cls)
 
     data = {
         "volume": volume,
@@ -1210,6 +1218,7 @@ def test_3d_transforms_keypoint_positions(augmentation_cls, params):
         seed=137,
     )
 
+    volume = _volume_with_supported_channels(volume, augmentation_cls)
     transformed = transform(volume=volume, keypoints=keypoints)
 
     if issubclass(augmentation_cls, A.VolumeOnlyTransform):

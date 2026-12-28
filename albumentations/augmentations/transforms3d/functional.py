@@ -34,7 +34,7 @@ from numpy.typing import NDArray
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array, round_fill
 from albumentations.core.memory_layout import c_order_copy
-from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
+from albumentations.core.type_definitions import NUM_RGB_CHANNELS, NUM_VOLUME_DIMENSIONS, VolumeType
 from albumentations.core.utils import get_volume_shape
 
 AxisValues3D = Mapping[Literal["x", "y", "z"], float] | Mapping[str, float]
@@ -1399,6 +1399,58 @@ def std_shift_intensity(volume: ImageInputT, factor: float, scope: Literal["volu
     if data.dtype != np.uint8:
         clip(array, out=array)
     return cast("ImageInputT", numpy_to_tensor_storage(array) if tensor_input else array)
+
+
+# Rotate the two zero-sum chroma components and preserve the luma projection.
+_RGB_TO_YIQ = np.array(((0.299, 0.587, 0.114), (0.595716, -0.274453, -0.321263), (0.211456, -0.522591, 0.311135)))
+_YIQ_TO_RGB = np.linalg.inv(_RGB_TO_YIQ)
+
+
+def color_twist_matrix(hue: float, saturation: float, brightness: float, contrast: float) -> NDArray[np.float32] | None:
+    """Build the normalized RGB affine map once per draw. A missing matrix denotes exact identity."""
+    if hue % 360 == 0 and saturation == brightness == contrast == 1:
+        return None
+    angle = math.radians(hue)
+    cosine = saturation * math.cos(angle)
+    sine = saturation * math.sin(angle)
+    chroma = np.array(((1, 0, 0), (0, cosine, sine), (0, -sine, cosine)))
+    matrix = np.empty((3, 4), dtype=np.float32)
+    matrix[:, :3] = (brightness * contrast) * (_YIQ_TO_RGB @ chroma @ _RGB_TO_YIQ)
+    matrix[:, 3] = brightness * (1 - contrast) * 0.5
+    return matrix
+
+
+def color_twist_3d(volume: VolumeType, matrix: NDArray[np.float32] | None, *, batch: bool = False) -> VolumeType:
+    """Apply one color twist to DHWC or NDHWC RGB data, saturating only at the output."""
+    if volume.ndim != NUM_VOLUME_DIMENSIONS + int(batch) or volume.shape[-1] != NUM_RGB_CHANNELS:
+        raise ValueError(f"RandomColorTwist3D requires an RGB volume with 3 channels, got shape {volume.shape}")
+    if matrix is None or not volume.size:
+        return volume
+
+    if volume.dtype == np.uint8:
+        # OpenCV rounds and saturates on the final store. Keep the shared replay matrix normalized.
+        matrix = matrix.copy()
+        matrix[:, 3] *= 255
+
+        if volume.flags.c_contiguous:
+            pixels = volume.reshape(-1, volume.shape[-2], NUM_RGB_CHANNELS)
+            return cast("VolumeType", cv2.transform(pixels, matrix).reshape(volume.shape))
+
+    # Each floating-point plane gets the same SIMD tail, even for an odd voxel count.
+    # Limit packing of strided inputs and promotion of half precision to one plane.
+    output = np.empty(volume.shape, dtype=volume.dtype)
+    for index in np.ndindex(volume.shape[:-3]):
+        plane = volume[index]
+        dest = output[index]
+        if volume.dtype == np.float16:
+            work = plane.astype(np.float32, order="C")
+            cv2.transform(work, matrix, dst=work)
+            clip(work, out=dest)
+        else:
+            cv2.transform(plane, matrix, dst=dest)
+            if volume.dtype == np.float32:
+                clip(dest, out=dest)
+    return output
 
 
 def fixed_mean_contrast(volume: ImageInputT, factor: float, clip_to_input_bounds: bool) -> ImageInputT:

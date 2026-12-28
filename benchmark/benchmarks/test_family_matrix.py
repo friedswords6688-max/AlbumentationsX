@@ -321,6 +321,7 @@ VOLUME_TRANSFORMS: Mapping[str, Factory] = {
         p=1.0,
     ),
     "coarse_shuffle3d": lambda: albumentations.CoarseShuffle3D(patch_size=(2, 4, 6), num_patches=3, p=1.0),
+    "random_color_twist3d": lambda: albumentations.RandomColorTwist3D(p=1.0),
     "fixed_mean_contrast": lambda: albumentations.FixedMeanContrast(p=1.0),
     "std_shift_intensity": lambda: albumentations.StdShiftIntensity(p=1.0),
     "clip_percentiles": lambda: albumentations.ClipPercentiles(p=1.0),
@@ -557,10 +558,12 @@ class TimeVolumetricFullMatrix:
 
     def setup(self, case_id: str) -> None:
         name, size_name, dtype_name = case_id.split("|")
-        self.transform = albumentations.Compose([VOLUME_TRANSFORMS[name]()], seed=137, strict=True)
+        transform = VOLUME_TRANSFORMS[name]()
+        channels = min(getattr(transform, "_supported_channel_counts", (1,)))
+        self.transform = albumentations.Compose([transform], seed=137, strict=True)
         self.data = {
             "mask3d": make_mask3d(size_name),
-            "volume": make_volume(size_name, 1, dtype_from_name(dtype_name)),
+            "volume": make_volume(size_name, channels, dtype_from_name(dtype_name)),
         }
 
     def time_transform(self, case_id: str) -> None:

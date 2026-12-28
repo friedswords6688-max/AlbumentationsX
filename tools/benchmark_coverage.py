@@ -254,6 +254,7 @@ VOLUME_ALIAS_TO_TRANSFORM = {
     "invert_mean": "Invert",
     "flip3d": "Flip3D",
     "coarse_shuffle3d": "CoarseShuffle3D",
+    "random_color_twist3d": "RandomColorTwist3D",
     "fixed_mean_contrast": "FixedMeanContrast",
     "std_shift_intensity": "StdShiftIntensity",
     "clip_percentiles": "ClipPercentiles",

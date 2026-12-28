@@ -101,6 +101,7 @@
   "Posterize": ["num_bits", "p"],
   "RGBShift": ["r_shift_range", "g_shift_range", "b_shift_range", "p"],
   "RandomBrightnessContrast": ["brightness_range", "contrast_range", "brightness_by_max", "ensure_safe_output", "p"],
+  "RandomColorTwist3D": ["hue_range", "saturation_range", "brightness_range", "contrast_range", "p"],
   "RandomCrop": ["height", "width", "pad_if_needed", "pad_position", "border_mode", "fill", "fill_mask", "p"],
   "RandomCrop3D": ["size", "pad_if_needed", "fill", "fill_mask", "p"],
   "RandomCropFromBorders": ["crop_left", "crop_right", "crop_top", "crop_bottom", "p"],

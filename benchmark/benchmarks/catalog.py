@@ -200,11 +200,12 @@ def _spec_index(signature: tuple[tuple[str, int], ...]) -> Mapping[str, Transfor
     for name, transform_cls in _class_index(signature).items():
         route = _route_for_transform(name, transform_cls)
         benchmark = route != "dedicated_tensor"
+        channels = min(getattr(transform_cls, "_supported_channel_counts", (1,))) if route == "volume" else 3
         specs[name] = TransformBenchmarkSpec(
             name=name,
             route=route,
             params=PARAM_OVERRIDES.get(name, {}),
-            channels=CHANNEL_OVERRIDES.get(name, 3),
+            channels=CHANNEL_OVERRIDES.get(name, channels),
             benchmark=benchmark,
             reason=DEDICATED_TENSOR_BENCHMARK_TRANSFORMS.get(name, ""),
         )
@@ -345,7 +346,7 @@ def _temporal_data(spec: TransformBenchmarkSpec) -> dict[str, Any]:
 
 
 def _volume_data(spec: TransformBenchmarkSpec) -> dict[str, Any]:
-    volume = make_volume()
+    volume = make_volume(channels=spec.channels)
     mask3d = (volume[..., 0] > 127).astype(np.uint8)
     return {"mask3d": mask3d, "volume": volume}
 

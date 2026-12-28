@@ -663,6 +663,15 @@ _BASE_CASE_SPECS: list[list[Any]] = [
         },
     ],
     [A.CoarseShuffle3D, {"patch_size": (2, 3, 4), "num_patches": 2}],
+    [
+        A.RandomColorTwist3D,
+        {
+            "hue_range": (-45, 60),
+            "saturation_range": (0.5, 1.4),
+            "brightness_range": (0.9, 1.1),
+            "contrast_range": (0.7, 1.3),
+        },
+    ],
     [A.FixedMeanContrast, {"factor_range": (0.7, 1.3), "clip_to_input_bounds": True}],
     [A.StdShiftIntensity, {"factor_range": (-0.2, 0.3), "scope": "channel"}],
     [A.ClipPercentiles, {"percentiles": (5, 95), "scope": "channel"}],
@@ -1417,6 +1426,7 @@ _EXACT_TRANSFORMS = {
     A.PatchSwap3D,
     A.Pad,
     A.PlanckianJitter,
+    A.RandomColorTwist3D,
     A.RandomRotate90,
     A.RandomRotate90_3D,
     A.Resize,

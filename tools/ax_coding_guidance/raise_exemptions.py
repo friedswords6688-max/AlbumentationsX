@@ -80,6 +80,7 @@ _GROUPS: tuple[tuple[str, dict[str, int]], ...] = (
             "augmentations.other.temporal.UniformTemporalSubsample.apply_to_masks": 1,
             "augmentations.pixel.color_basic.Equalize.sample_parameters": 1,
             "augmentations.transforms3d.functional.affine_3d": 3,
+            "augmentations.transforms3d.functional.color_twist_3d": 1,  # Requires an RGB triplet per voxel.
             "augmentations.transforms3d.functional.remap_3d": 3,
             "augmentations.transforms3d.transforms._reference_volume_shape": 1,
             "core.bbox_utils.check_bboxes": 3,

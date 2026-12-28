@@ -30,6 +30,7 @@ MAX_APPLY_BODY_LINES = 20
 APPROVED_RANDOM_TRANSFORM_NAMES = frozenset(
     {
         "RandomBrightnessContrast",
+        "RandomColorTwist3D",  # Public name specified by #1228.
         "RandomCrop",
         "RandomCrop3D",
         "RandomCropFromBorders",
