@@ -46,6 +46,7 @@ from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
 from .serialization import (
     Serializable,
+    _restore_local_targets,
     decode_replay_value,
     encode_replay_value,
     get_shortest_class_fullname,
@@ -66,13 +67,22 @@ from .tensor import (
     validate_vector_field_input,
 )
 from .tracing import TraceOptions, TraceResult, _ExecutionTrace
-from .transforms_interface import BasicTransform, DualTransform, _check_target_conflicts
+from .transforms_interface import BasicTransform, DualTransform
 from .type_definitions import (
     VECTOR_FIELD_TARGET_INFO_BY_NAME,
     VECTOR_FIELD_TARGET_NAMES,
     Targets,
 )
-from .utils import DataProcessor, coordinate_dtype, format_args, get_shape, split_channels
+from .utils import (
+    _CANONICAL_TARGETS,
+    DataProcessor,
+    _resolve_target_aliases,
+    _target_edges,
+    coordinate_dtype,
+    format_args,
+    get_shape,
+    split_channels,
+)
 
 __all__ = [
     "BaseCompose",
@@ -319,7 +329,6 @@ _OPTIONAL_CHANNEL_RANKS = {
     target: len(axes) for target, axes in _SPATIAL_AXES.items() if target not in _VECTOR_FIELD_TARGETS
 }
 _VOLUMETRIC_TARGETS = frozenset(target for target, axes in _SPATIAL_AXES.items() if "D" in axes)
-_CANONICAL_TARGETS = frozenset((*AVAILABLE_KEYS, *_SPATIAL_AXES))
 
 _VALID_INSTANCE_BINDING_TARGETS = frozenset({"mask", "masks", "bboxes", "keypoints"})
 # Distinct ferry-key constants used to shuttle per-row instance ids through `data`
@@ -438,7 +447,9 @@ class BaseCompose(InvocationRngOwner, Serializable):
         self.replay_mode = False
         self._record_replay = False
         self._replay_visits: tuple[tuple[int, dict[str, Any]], ...] | None = None
-        self._additional_targets: dict[str, str] = {}
+        # Keep declared edges for reconstruction and later overrides. Execution reads only terminal names.
+        self._target_declarations: dict[str, str] = {}
+        self._additional_targets = self._child_targets()
         self._available_keys: set[str] = set()
         self._configured_processors: dict[str, BboxProcessor | KeypointsProcessor] = {}
         self._set_keys()
@@ -984,14 +995,13 @@ class BaseCompose(InvocationRngOwner, Serializable):
 
     @property
     def additional_targets(self) -> dict[str, str]:
-        """Get additional targets dictionary. Maps custom target names to built-in types
-        (e.g. {'image2': 'image'}). Used when adding targets via add_targets.
+        """Get a copy of the registered mappings, including intermediate aliases.
 
         Returns:
             dict[str, str]: Dictionary containing additional targets mapping.
 
         """
-        return self._additional_targets
+        return self._target_declarations.copy()
 
     @property
     def available_keys(self) -> set[str]:
@@ -1046,6 +1056,19 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """
         return True
 
+    def _serialize_child(self, child: TransformType, *, replay: bool) -> dict[str, Any]:
+        """Retain child-local declarations needed to resolve the parent after reconstruction."""
+        state = child.get_dict_with_id() if replay else child.to_dict_private()
+        if not isinstance(child, Compose):
+            local = {
+                alias: target
+                for alias, target in getattr(child, "_target_declarations", {}).items()
+                if alias not in self._target_declarations
+            }
+            if local:
+                state["__local_targets__"] = local
+        return state
+
     def to_dict_private(self) -> dict[str, Any]:
         """Build a detached constructor representation that preserves child order and policy, so serialization and
         graph edits can recreate an equivalent composition.
@@ -1056,7 +1079,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """
         return {
             "__class_fullname__": self.get_class_fullname(),
-            "transforms": [t.to_dict_private() for t in self.transforms],
+            "transforms": [self._serialize_child(t, replay=False) for t in self.transforms],
             **self._get_reconstruction_kwargs(),
         }
 
@@ -1072,7 +1095,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
             "__class_fullname__": self.get_class_fullname(),
             "id": id(self),
             "params": None,
-            "transforms": [t.get_dict_with_id() for t in self.transforms],
+            "transforms": [self._serialize_child(t, replay=True) for t in self.transforms],
             **self._get_reconstruction_kwargs(),
         }
 
@@ -1082,12 +1105,15 @@ class BaseCompose(InvocationRngOwner, Serializable):
 
         Args:
             additional_targets (dict[str, str] | None): Names mapped to target types, such as
-                `{"right": "image"}`. Repeating a mapping is allowed. Pass None to add no names.
+                `{"right": "image", "aux": "right"}`. Both names resolve to `image` in either order.
+                An identity mapping for a built-in or primary target has no effect.
+                Child aliases participate in validation without registering them on siblings.
+                Repeating a mapping is allowed. Pass None to add no names.
 
         Raises:
             TypeError: If the input is not a mapping of strings to strings.
-            ValueError: If a target type is unknown or an alias already names a different type.
-                Existing registrations are preserved when a conflict is detected.
+            ValueError: If a target is unknown, mappings form a cycle, or an alias already names a different
+                target. Existing registrations are preserved.
 
         """
         if additional_targets is not None and not isinstance(additional_targets, Mapping):
@@ -1098,48 +1124,82 @@ class BaseCompose(InvocationRngOwner, Serializable):
                     raise TypeError(
                         f"additional_targets must map string names to string target kinds, got {alias!r}: {target!r}",
                     )
-                if target not in _CANONICAL_TARGETS and not self._has_target_handler(self.transforms, target):
+                if (
+                    target not in additional_targets
+                    and target not in self._additional_targets
+                    and not self._is_primary(target)
+                ):
                     raise ValueError(
                         f"additional_targets[{alias!r}] refers to unknown target {target!r}. "
                         "Use a supported target such as 'image' or 'mask'.",
                     )
-            self._check_target_conflicts(additional_targets)
-        self._add_targets(additional_targets)
+            edges = _target_edges(additional_targets, self._is_primary)
+            if edges:
+                self._update_targets(edges, validate_only=True)
+                self._update_targets(edges, validate_only=False)
+                return
+        self._set_keys()
 
-    @staticmethod
-    def _has_target_handler(transforms: TransformsSeqType, target: str) -> bool:
-        return any(
-            BaseCompose._has_target_handler(transform.transforms, target)
+    def _is_primary(self, target: str) -> bool:
+        return target in _CANONICAL_TARGETS or any(
+            BaseCompose._is_primary(transform, target)
             if isinstance(transform, BaseCompose)
-            else target in transform.available_keys
-            for transform in transforms
+            else target in transform.targets
+            for transform in self.transforms
         )
 
-    def _check_target_conflicts(self, additional_targets: dict[str, str]) -> None:
-        if self._additional_targets:
-            _check_target_conflicts(self._additional_targets, additional_targets)
-        for transform in self.transforms:
-            if isinstance(transform, BaseCompose):
-                BaseCompose._check_target_conflicts(transform, additional_targets)
-            elif registered := getattr(transform, "_additional_targets", None):
-                _check_target_conflicts(registered, additional_targets)
-        for processor in self.processors.values():
-            if registered := getattr(processor, "_additional_targets", None):
-                _check_target_conflicts(registered, additional_targets)
+    def _child_targets(self) -> dict[str, str]:
+        """Collect terminal types for boundary checks, without promoting local handlers to other branches."""
+        routes: dict[str, str] = {}
+        for child in self.transforms:
+            if not isinstance(child, (BaseCompose, BasicTransform)):
+                continue
+            for alias, target in getattr(child, "_additional_targets", {}).items():
+                if routes.setdefault(alias, target) != target:
+                    raise ValueError(f"Conflicting additional_targets for {alias!r} across child transforms")
+        # Terminal names in one branch must not be interpreted as intermediate aliases from another.
+        for alias, target in routes.items():
+            if target in routes:
+                raise ValueError(
+                    f"Conflicting additional_targets for {alias!r}: {target!r} is remapped in another child"
+                )
+            if not self._is_primary(target):
+                raise ValueError(f"additional_targets[{alias!r}] refers to unknown target {target!r}")
+        return routes
 
-    def _add_targets(self, additional_targets: dict[str, str] | None) -> None:
-        if additional_targets:
-            if self._additional_targets:
-                _check_target_conflicts(self._additional_targets, additional_targets)
-            self._additional_targets.update(additional_targets)
-            for transform in self.transforms:
-                if isinstance(transform, BaseCompose) and type(transform).add_targets is BaseCompose.add_targets:
-                    BaseCompose._add_targets(transform, additional_targets)
-                else:
-                    transform.add_targets(additional_targets)
-            for processor in self.processors.values():
-                processor.add_targets(additional_targets)
-        self._set_keys()
+    def _update_targets(self, edges: dict[str, str], *, validate_only: bool) -> None:
+        """Preflight all declarations before publishing any update to the graph."""
+        declared = self._target_declarations
+        local = {
+            name: target
+            for name, target in self._additional_targets.items()
+            if name not in declared and name not in edges
+        }
+        resolved = _resolve_target_aliases({**local, **declared}, edges)
+        for child in self.transforms:
+            # A sibling need not know a child-local name. Forward the new alias alone with its terminal type.
+            routes = getattr(child, "_additional_targets", {})
+            forwarded = {
+                name: resolved[name] if target in local and target not in routes else target
+                for name, target in edges.items()
+            }
+            if isinstance(child, BaseCompose) and type(child).add_targets is BaseCompose.add_targets:
+                BaseCompose._update_targets(child, forwarded, validate_only=validate_only)
+            elif validate_only:
+                _resolve_target_aliases(getattr(child, "_target_declarations", {}), forwarded)
+            else:
+                child.add_targets(forwarded)
+        for processor in self.processors.values():
+            if validate_only:
+                _resolve_target_aliases(getattr(processor, "_target_declarations", {}), edges)
+            else:
+                processor.add_targets(edges)
+        if not validate_only:
+            self._additional_targets = resolved
+            declared.update(edges)
+            if isinstance(self, Compose) and hasattr(self, "_tensor_metadata_keys"):
+                self._tensor_metadata_keys = self._declared_tensor_metadata_keys(self.transforms)
+            self._set_keys()
 
     def _set_keys(self) -> None:
         """Set _available_keys from additional_targets and child transforms and targets_as_params.
@@ -1840,9 +1900,10 @@ class Compose(BaseCompose, HubMixin):
             Can be a dict of params or a BboxParams object. Default is None.
         keypoint_params (dict[str, Any] | KeypointParams | None): Parameters for keypoint transforms.
             Can be a dict of params or a KeypointParams object. Default is None.
-        additional_targets (dict[str, str] | None): A dictionary mapping additional target names
-            to their types. For example, {'image2': 'image'}. Passing a spatial alias also
-            requires passing its canonical target (`image` in this example). Default is None.
+        additional_targets (dict[str, str] | None): Map names to target types or other aliases.
+            Chains follow overrides of built-in names regardless of key order. For example,
+            `{"aux": "mask", "mask": "image"}` treats both as images. A spatial alias requires
+            its final target (`image` here), even when intermediate names are omitted. Default is None.
         semantic_mask_label_mappings (dict[str, dict[int, int]] | None): Label replacements applied to spatial mask
             targets when a realized transform emits a label-mapping event. The outer key is the emitted event name;
             `D4` and `SquareSymmetry` emit the corresponding base reflection event (`HorizontalFlip`, `VerticalFlip`,
@@ -2006,6 +2067,12 @@ class Compose(BaseCompose, HubMixin):
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
 
         self._shared_label_fields = self._find_shared_label_fields()
+        if self._additional_targets and self.processors:
+            scoped = {
+                key: value for key, value in self._additional_targets.items() if key not in (additional_targets or {})
+            }
+            for processor in self.processors.values():
+                processor.add_targets(scoped)
         self.add_targets(additional_targets)
         normalized_mask_mappings = _normalize_semantic_mask_label_mappings(semantic_mask_label_mappings)
         self.semantic_mask_label_mappings = normalized_mask_mappings
@@ -3935,7 +4002,7 @@ class Compose(BaseCompose, HubMixin):
         return {
             "bbox_params": copy.deepcopy(bbox_params),
             "keypoint_params": copy.deepcopy(keypoint_params),
-            "additional_targets": self.additional_targets.copy(),
+            "additional_targets": self.additional_targets,
             "semantic_mask_label_mappings": copy.deepcopy(self.semantic_mask_label_mappings),
             "p": self.p,
             "is_check_shapes": self.is_check_shapes,
@@ -4900,7 +4967,7 @@ class ReplayCompose(Compose):
             args = {
                 k: decode_replay_value(v) if k == "keypoint_params" else v
                 for k, v in transform_dict.items()
-                if k not in ["__class_fullname__", "applied", "params"]
+                if k not in ["__class_fullname__", "applied", "params", "__local_targets__"]
             }
             cls = resolve_serialized_class(name, "replay")
             if "transforms" in args:
@@ -4912,6 +4979,7 @@ class ReplayCompose(Compose):
                     for t in args["transforms"]
                 ]
             transform = cls(**args)
+            _restore_local_targets(transform, transform_dict)
 
         if isinstance(transform, ReplayCompose) and params is not None:
             transform._replay_label_state = params.get("label_metadata")

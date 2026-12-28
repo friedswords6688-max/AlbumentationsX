@@ -20,7 +20,7 @@ from albucore import get_opencv_max_channels
 from albumentations.core.label_manager import LabelManager, LabelReplayState
 
 from .serialization import Serializable
-from .type_definitions import NUM_VOLUME_DIMENSIONS
+from .type_definitions import NUM_VOLUME_DIMENSIONS, Targets
 
 
 def call_with_channel_axis(
@@ -259,6 +259,45 @@ def _keep_positive_extents(result: np.ndarray, exact: np.ndarray) -> None:
         np.nextafter(values, result.dtype.type(direction), out=values, where=collapsed & inward)
 
 
+_CANONICAL_TARGETS = frozenset(target.name.lower() for target in Targets)
+
+
+def _target_edges(
+    additional_targets: dict[str, str], is_primary: Callable[[str], bool] = _CANONICAL_TARGETS.__contains__
+) -> dict[str, str]:
+    """Ignore explicit identities only for real targets, never for unbound aliases."""
+    return {alias: target for alias, target in additional_targets.items() if alias != target or not is_primary(target)}
+
+
+def _resolve_target_aliases(registered: dict[str, str], additional_targets: dict[str, str]) -> dict[str, str]:
+    """Compile declared edges to terminal names without mutating either input or changing field order."""
+    for alias, target in additional_targets.items():
+        if alias in registered and target != registered[alias]:
+            raise ValueError(
+                "Trying to overwrite existed additional targets. "
+                f"Key={alias} Exists={registered[alias]} New value: {target}",
+            )
+
+    resolved = {**registered, **additional_targets}
+    for alias, first in resolved.items():
+        if first not in resolved:
+            continue
+        # Compress each path in place. Later paths can reuse its terminal without recursion.
+        path = {alias: 0}
+        target = first
+        while target in resolved:
+            if target in path:
+                cycle = list(path)[path[target] :]
+                start = cycle.index(min(cycle))
+                chain = " -> ".join([*cycle[start:], *cycle[:start], cycle[start]])
+                raise ValueError(f"Cycle in additional_targets: {chain}")
+            path[target] = len(path)
+            target = resolved[target]
+        for name in path:
+            resolved[name] = target
+    return resolved
+
+
 class DataProcessor(ABC, Generic[ParamsT]):
     """Abstract base for data processors: convert, validate, filter. Subclasses: BboxProcessor,
     KeypointsProcessor. Uses Params.
@@ -278,8 +317,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
         self.label_manager = LabelManager()
         self.label_data: dict[str, dict[str, Any]] | None = None
         self.coordinate_dtypes: dict[str, type[np.float32 | np.float64]] = {}
-        # Cached so get_shape lookups can resolve aliased image/mask/volume keys
-        # (e.g. {'custom_image_key': 'image'}). Updated by add_targets.
+        self._target_declarations: dict[str, str] = {}
         self._additional_targets: dict[str, str] = {}
 
         if additional_targets is not None:
@@ -298,17 +336,13 @@ class DataProcessor(ABC, Generic[ParamsT]):
         raise NotImplementedError
 
     def add_targets(self, additional_targets: dict[str, str]) -> None:
-        """Register additional target keys processed like `default_data_name`, and cache
-        the full alias map so shape-helper lookups resolve aliased image/mask/volume keys.
-
-        Maps name to type; type must match `default_data_name`. Caching the full alias
-        map lets `get_shape`/`get_volume_shape` resolve aliased image/mask/volume keys.
-        Compose calls this when building the pipeline.
-        """
-        self._additional_targets.update(additional_targets)
-        for k, v in additional_targets.items():
-            if v == self.default_data_name and k not in self.data_fields:
-                self.data_fields.append(k)
+        """Register aliases and rebuild the ordered fields that still resolve to this processor."""
+        additional_targets = _target_edges(additional_targets)
+        self._additional_targets = _resolve_target_aliases(self._target_declarations, additional_targets)
+        self._target_declarations.update(additional_targets)
+        default = self.default_data_name
+        self.data_fields = [] if default in self._additional_targets else [default]
+        self.data_fields.extend(name for name, target in self._additional_targets.items() if target == default)
 
     def _present_data_fields(self, data: dict[str, Any]) -> list[str]:
         """Return the targets in `data`: the canonical one first, then aliases in the order they were added."""

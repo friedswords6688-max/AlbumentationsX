@@ -780,8 +780,15 @@ def test_tensor_crop_metadata_uses_targets_as_params_without_a_tensor_declaratio
     assert result["crop"] is cropping_bbox
 
 
-def test_invalid_targets_as_params_tensor_fails_before_transform_probability() -> None:
-    transform = A.Compose([A.HistogramMatching(metadata_key="refs", p=0.0)], strict=True)
+@pytest.mark.parametrize("remapped", [False, True])
+def test_invalid_targets_as_params_tensor_fails_before_transform_probability(remapped: bool) -> None:
+    transform = A.Compose(
+        [A.HistogramMatching(metadata_key="refs", p=0.0)],
+        additional_targets={"refs": "mask"} if remapped else None,
+        strict=True,
+    )
+    if remapped:
+        transform.add_targets({"mask": "user_data"})
     refs = [torch.zeros((3, 5, 7), dtype=torch.float64)]
 
     with pytest.raises(TypeError, match=r"refs\[0\].*dtype one of"):

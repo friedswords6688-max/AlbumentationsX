@@ -1483,8 +1483,8 @@ class CopyAndPaste(DualTransform):
         """
         super().add_targets(additional_targets)
         # `masks` describe the instances of `bboxes` only, so occlusion refits no other box target.
-        for alias, target in additional_targets.items():
-            if target == "bboxes" and alias != target:
+        for alias, target in self._additional_targets.items():
+            if target == "bboxes":
                 self._key2func[alias] = self._apply_to_bbox_alias
 
     def _apply_to_bbox_alias(self, bboxes: np.ndarray, **params: Any) -> np.ndarray:

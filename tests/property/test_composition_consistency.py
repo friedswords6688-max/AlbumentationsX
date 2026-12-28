@@ -17,14 +17,28 @@ def test_additional_targets_receive_matching_semantics(data: tuple[np.ndarray, n
     image, mask = data
     transform = A.Compose(
         [A.HorizontalFlip(p=1.0)],
-        additional_targets={"paired_image": "image", "paired_mask": "mask"},
+        additional_targets={
+            "second_image": "paired_image",
+            "paired_image": "image",
+            "paired_mask": "mask",
+            "second_mask": "paired_mask",
+        },
         strict=True,
     )
 
-    result = transform(image=image, paired_image=image.copy(), mask=mask, paired_mask=mask.copy())
+    result = transform(
+        image=image,
+        paired_image=image.copy(),
+        second_image=image.copy(),
+        mask=mask,
+        paired_mask=mask.copy(),
+        second_mask=mask.copy(),
+    )
 
     np.testing.assert_array_equal(result["image"], result["paired_image"])
+    np.testing.assert_array_equal(result["image"], result["second_image"])
     np.testing.assert_array_equal(result["mask"], result["paired_mask"])
+    np.testing.assert_array_equal(result["mask"], result["second_mask"])
 
 
 @given(image=image_arrays())

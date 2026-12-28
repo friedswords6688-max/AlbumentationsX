@@ -251,7 +251,7 @@ def from_dict(
     if lmbd is not None:
         return lmbd
     name = transform["__class_fullname__"]
-    args = {k: v for k, v in transform.items() if k != "__class_fullname__"}
+    args = {k: v for k, v in transform.items() if k not in {"__class_fullname__", "__local_targets__"}}
 
     cls = resolve_serialized_class(name, "transform_dict.transform")
 
@@ -261,7 +261,15 @@ def from_dict(
             raise TypeError("transform_dict.transform.transforms must be a list or tuple of serialized transforms")
         args["transforms"] = [from_dict({"transform": t}, nonserializable=nonserializable) for t in args["transforms"]]
 
-    return cls(**args)
+    restored = cls(**args)
+    _restore_local_targets(restored, transform)
+    return restored
+
+
+def _restore_local_targets(transform: Any, state: Mapping[str, Any]) -> None:
+    """Restore local aliases before an enclosing Compose resolves references to them."""
+    if "__local_targets__" in state:
+        transform.add_targets(state["__local_targets__"])
 
 
 def check_data_format(data_format: Literal["json", "yaml"]) -> None:

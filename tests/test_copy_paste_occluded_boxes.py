@@ -126,14 +126,17 @@ def test_boxes_without_one_mask_each_are_kept(box_count: int) -> None:
 
 
 @pytest.mark.parametrize("with_primary_boxes", [True, False], ids=["with-bboxes", "alias-only"])
-def test_bbox_alias_is_not_refitted_to_the_primary_masks(with_primary_boxes: bool) -> None:
+@pytest.mark.parametrize("chained", [False, True])
+def test_bbox_alias_is_not_refitted_to_the_primary_masks(with_primary_boxes: bool, chained: bool) -> None:
     shapes = [[0, 10, 40, 50]]
     pipeline = A.Compose(
         [A.CopyAndPaste(p=1)],
         bbox_params=A.BboxParams(coord_format="pascal_voc"),
-        additional_targets={"other_bboxes": "bboxes"},
+        additional_targets={"other_bboxes": "mask" if chained else "bboxes"},
         seed=137,
     )
+    if chained:
+        pipeline.add_targets({"mask": "bboxes"})
     other = np.array([[90, 0, 95, 5]], np.float32)
     data = {
         "image": np.zeros((*_SHAPE, 3), np.uint8),

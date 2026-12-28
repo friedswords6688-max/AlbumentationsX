@@ -63,7 +63,14 @@ from albumentations.core.validation import ValidatedTransformMeta
 
 from .serialization import Serializable, SerializableMeta, get_shortest_class_fullname
 from .type_definitions import ALL_TARGETS, VECTOR_FIELD_TARGET_NAMES, StackedMasks4D, Targets, VolumeType
-from .utils import format_args, get_volume_shape, get_volumes_shape
+from .utils import (
+    _CANONICAL_TARGETS,
+    _resolve_target_aliases,
+    _target_edges,
+    format_args,
+    get_volume_shape,
+    get_volumes_shape,
+)
 
 _ArrayTargetT = TypeVar("_ArrayTargetT", bound=NDArray[np.generic] | torch.Tensor)
 
@@ -384,15 +391,6 @@ def _with_first_codes(keypoints: np.ndarray, equal_codes: Mapping[int, Mapping[i
     return grouped
 
 
-def _check_target_conflicts(registered: dict[str, str], additional_targets: dict[str, str]) -> None:
-    for alias, target in additional_targets.items():
-        if alias in registered and target != registered[alias]:
-            raise ValueError(
-                "Trying to overwrite existed additional targets. "
-                f"Key={alias} Exists={registered[alias]} New value: {target}",
-            )
-
-
 class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     """Base class for all transforms in Albumentations. Provides core functionality for application,
     serialization, and params.
@@ -595,6 +593,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     def __init__(self, p: float = 0.5):
         self.p = p
         self.invocation_key = object()
+        self._target_declarations: dict[str, str] = {}
         self._additional_targets: dict[str, str] = {}
         self._replay_params: dict[Any, Any] = {}
         self._key2func = {}
@@ -1726,19 +1725,30 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
         Args:
             additional_targets (dict[str, str]): Names mapped to target types, such as
-                `{"right": "image"}`. Repeating a mapping is allowed.
+                `{"right": "image", "aux": "right"}`. Both names use the image handler.
+                Repeating a mapping is allowed.
 
         Raises:
-            ValueError: If an alias already names a different target type. The entire mapping is rejected.
+            ValueError: If mappings form a cycle or change an existing alias. The entire mapping is rejected.
 
         """
-        if self._additional_targets:
-            _check_target_conflicts(self._additional_targets, additional_targets)
-        for alias, target in additional_targets.items():
-            self._additional_targets[alias] = target
-            if target in self._available_keys:
-                self._key2func[alias] = self._key2func[target]
-                self._available_keys.add(alias)
+        handlers = self.targets.copy()
+        additional_targets = _target_edges(
+            additional_targets, lambda name: name in _CANONICAL_TARGETS or name in handlers
+        )
+        if not additional_targets:
+            return
+        resolved = _resolve_target_aliases(self._target_declarations, additional_targets)
+        # A later override can redirect an earlier alias to a target this leaf does not handle.
+        for alias, target in resolved.items():
+            if target in handlers:
+                handlers[alias] = handlers[target]
+            else:
+                handlers.pop(alias, None)
+        self._target_declarations.update(additional_targets)
+        self._additional_targets = resolved
+        self._key2func = handlers
+        self._available_keys = set(handlers)
 
     @property
     def targets_as_params(self) -> list[str]:
